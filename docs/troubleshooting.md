@@ -46,6 +46,8 @@ That checks Docker access, Chrome discovery, the host DevTools endpoint, and whe
 
 If the failure is route-related, re-run `./launch.bash doctor` and inspect the reported host and container connectivity details before changing anything else.
 
+On WSL with Windows Chrome, the launcher may report a container DevTools host as an IP address even when the route was discovered through `host.docker.internal`. That is expected: newer Chrome DevTools WebSocket handshakes reject non-localhost hostnames in the `Host` header, so WebVisionKit resolves the Docker route and connects through the IP literal.
+
 ## I Want To Practice Inputs Safely
 
 Use `game://input-lab`. It is the recommended calibration environment for pointer, click, drag, scroll, text, and keyboard tasks.

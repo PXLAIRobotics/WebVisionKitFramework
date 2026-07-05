@@ -1165,7 +1165,7 @@ probe_chrome_host_from_container() {
   local probe_code
   local -a docker_args=( --rm )
 
-  probe_code=$'import os\nimport socket\n\nhost = os.environ["WEBVISIONKIT_PROBE_HOST"]\nport = int(os.environ["WEBVISIONKIT_PROBE_PORT"])\ntimeout = float(os.environ.get("WEBVISIONKIT_PROBE_TIMEOUT_SECONDS", "1.5"))\n\nsock = socket.create_connection((host, port), timeout=timeout)\nsock.close()\n'
+  probe_code=$'import ipaddress\nimport json\nimport os\nimport socket\nimport sys\nimport urllib.request\nfrom urllib.parse import urlsplit, urlunsplit\n\nimport websocket\n\nhost = os.environ["WEBVISIONKIT_PROBE_HOST"]\nport = int(os.environ["WEBVISIONKIT_PROBE_PORT"])\ntimeout = float(os.environ.get("WEBVISIONKIT_PROBE_TIMEOUT_SECONDS", "1.5"))\n\n\ndef is_ipv4(value):\n    try:\n        return ipaddress.ip_address(value).version == 4\n    except ValueError:\n        return False\n\n\ndef candidate_hosts(value):\n    candidates = []\n    if is_ipv4(value) or value == "localhost":\n        candidates.append(value)\n    try:\n        infos = socket.getaddrinfo(value, port, family=socket.AF_INET, type=socket.SOCK_STREAM)\n    except socket.gaierror:\n        infos = []\n    for info in infos:\n        address = info[4][0]\n        if address not in candidates:\n            candidates.append(address)\n    return candidates\n\n\ndef rewrite_ws_host(ws_url, effective_host):\n    parsed = urlsplit(ws_url.replace("\\\\/", "/"))\n    return urlunsplit((parsed.scheme, f"{effective_host}:{port}", parsed.path, parsed.query, parsed.fragment))\n\n\nerrors = []\nfor effective_host in candidate_hosts(host):\n    version_url = f"http://{effective_host}:{port}/json/version"\n    try:\n        with urllib.request.urlopen(version_url, timeout=timeout) as response:\n            version_data = json.loads(response.read().decode("utf-8"))\n        browser_ws_url = str(version_data.get("webSocketDebuggerUrl") or "").strip()\n        if not browser_ws_url:\n            raise RuntimeError("DevTools version response did not include webSocketDebuggerUrl")\n        ws_url = rewrite_ws_host(browser_ws_url, effective_host)\n        ws = websocket.create_connection(ws_url, timeout=timeout)\n        try:\n            ws.send(json.dumps({"id": 1, "method": "Target.getTargets", "params": {}}))\n            payload = json.loads(ws.recv())\n        finally:\n            ws.close()\n        if "result" not in payload:\n            raise RuntimeError(f"Target.getTargets failed: {payload}")\n        print(effective_host)\n        sys.exit(0)\n    except Exception as exc:\n        errors.append(f"{effective_host}: {exc}")\n\nif errors:\n    print("; ".join(errors), file=sys.stderr)\nelse:\n    print(f"{host}: no IPv4 route candidates resolved inside the container", file=sys.stderr)\nsys.exit(1)\n'
 
   if is_native_linux && [[ "${host}" == "host.docker.internal" ]]; then
     docker_args+=( --add-host=host.docker.internal:host-gateway )
@@ -1177,8 +1177,7 @@ probe_chrome_host_from_container() {
     -e "WEBVISIONKIT_PROBE_PORT=${CHROME_PORT}" \
     -e "WEBVISIONKIT_PROBE_TIMEOUT_SECONDS=1.5" \
     "${IMAGE_NAME}" \
-    python -c "${probe_code}" \
-    >/dev/null 2>&1
+    python -c "${probe_code}"
 }
 
 resolve_wsl_linux_fallback_host_route() {
@@ -1215,15 +1214,25 @@ resolve_wsl_linux_fallback_host_route() {
   echo "[info] WSL fallback host candidates (gateway first): ${candidate_list}"
 
   for candidate in "${candidates[@]}"; do
+    local effective_host
     tried+=( "${candidate}" )
-    echo "[info] Probing container reachability to ${candidate}:${CHROME_PORT}"
-    if probe_chrome_host_from_container "${candidate}"; then
-      CHROME_HOST_IN_CONTAINER="${candidate}"
+    echo "[info] Probing container DevTools route via ${candidate}:${CHROME_PORT}"
+    if effective_host="$(probe_chrome_host_from_container "${candidate}" 2>/dev/null)"; then
+      effective_host="$(printf '%s\n' "${effective_host}" | awk 'NF { print; exit }')"
+      if [[ -z "${effective_host}" ]]; then
+        echo "[warn] Candidate ${candidate}:${CHROME_PORT} did not return an effective container host."
+        continue
+      fi
+      CHROME_HOST_IN_CONTAINER="${effective_host}"
       WSL_HOST_ROUTE_MODE="wsl-fallback-probed"
-      echo "[info] Selected CHROME_HOST_IN_CONTAINER=${candidate} after successful container probe."
+      if [[ "${effective_host}" == "${candidate}" ]]; then
+        echo "[info] Selected CHROME_HOST_IN_CONTAINER=${effective_host} after successful DevTools probe."
+      else
+        echo "[info] Selected CHROME_HOST_IN_CONTAINER=${effective_host} via ${candidate} after successful DevTools probe."
+      fi
       return 0
     fi
-    echo "[warn] Candidate ${candidate}:${CHROME_PORT} is not reachable from the container."
+    echo "[warn] Candidate ${candidate}:${CHROME_PORT} did not pass the container DevTools probe."
   done
 
   WSL_HOST_ROUTE_TRIED="$(IFS=', '; echo "${tried[*]}")"
@@ -1264,15 +1273,25 @@ resolve_wsl_windows_host_route() {
   echo "[info] WSL Windows host candidates (host.docker.internal first): ${candidate_list}"
 
   for candidate in "${candidates[@]}"; do
+    local effective_host
     tried+=( "${candidate}" )
-    echo "[info] Probing container reachability to ${candidate}:${CHROME_PORT}"
-    if probe_chrome_host_from_container "${candidate}"; then
-      CHROME_HOST_IN_CONTAINER="${candidate}"
+    echo "[info] Probing container DevTools route via ${candidate}:${CHROME_PORT}"
+    if effective_host="$(probe_chrome_host_from_container "${candidate}" 2>/dev/null)"; then
+      effective_host="$(printf '%s\n' "${effective_host}" | awk 'NF { print; exit }')"
+      if [[ -z "${effective_host}" ]]; then
+        echo "[warn] Candidate ${candidate}:${CHROME_PORT} did not return an effective container host."
+        continue
+      fi
+      CHROME_HOST_IN_CONTAINER="${effective_host}"
       WSL_HOST_ROUTE_MODE="wsl-windows-probed"
-      echo "[info] Selected CHROME_HOST_IN_CONTAINER=${candidate} after successful container probe."
+      if [[ "${effective_host}" == "${candidate}" ]]; then
+        echo "[info] Selected CHROME_HOST_IN_CONTAINER=${effective_host} after successful DevTools probe."
+      else
+        echo "[info] Selected CHROME_HOST_IN_CONTAINER=${effective_host} via ${candidate} after successful DevTools probe."
+      fi
       return 0
     fi
-    echo "[warn] Candidate ${candidate}:${CHROME_PORT} is not reachable from the container."
+    echo "[warn] Candidate ${candidate}:${CHROME_PORT} did not pass the container DevTools probe."
   done
 
   WSL_HOST_ROUTE_TRIED="$(IFS=', '; echo "${tried[*]}")"
@@ -1763,7 +1782,7 @@ run_container_devtools_probe() {
 
   browser_browser_ws_url_host="$(resolve_browser_ws_url)"
   browser_browser_ws_url_for_container="$(rewrite_ws_url_for_container "${browser_browser_ws_url_host}")"
-  probe_code=$'import json\nimport os\n\nimport websocket\n\nws_url = os.environ["BROWSER_BROWSER_WS_URL"]\nws = websocket.create_connection(ws_url, timeout=5)\ntry:\n    ws.send(json.dumps({"id": 1, "method": "Target.getTargets", "params": {}}))\n    payload = json.loads(ws.recv())\nfinally:\n    ws.close()\nif "result" not in payload:\n    raise RuntimeError(f"Browser websocket probe failed: {payload}")\ntarget_infos = payload["result"].get("targetInfos", [])\nprint(ws_url)\nprint(f"targets={len(target_infos)}")\n'
+  probe_code=$'import json\nimport os\nimport sys\n\nimport websocket\n\nws_url = os.environ["BROWSER_BROWSER_WS_URL"]\ntry:\n    ws = websocket.create_connection(ws_url, timeout=5)\nexcept Exception as exc:\n    print(f"[error] Could not open browser websocket {ws_url}: {exc}", file=sys.stderr)\n    if "Host header is specified" in str(exc):\n        print("[hint] Chrome rejected the DevTools websocket Host header. Let the launcher auto-select an IP route, or set CHROME_HOST_IN_CONTAINER to an IP literal.", file=sys.stderr)\n    sys.exit(1)\ntry:\n    try:\n        ws.send(json.dumps({"id": 1, "method": "Target.getTargets", "params": {}}))\n        payload = json.loads(ws.recv())\n    finally:\n        ws.close()\nexcept Exception as exc:\n    print(f"[error] Browser websocket probe failed for {ws_url}: {exc}", file=sys.stderr)\n    sys.exit(1)\nif "result" not in payload:\n    print(f"[error] Browser websocket probe failed for {ws_url}: {payload}", file=sys.stderr)\n    sys.exit(1)\ntarget_infos = payload["result"].get("targetInfos", [])\nprint(ws_url)\nprint(f"targets={len(target_infos)}")\n'
 
   docker run \
     "${docker_args[@]}" \
