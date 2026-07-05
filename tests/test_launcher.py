@@ -97,7 +97,7 @@ class LauncherFunctionTests(unittest.TestCase):
         )
         self.assertEqual(resolved, "172.29.0.1\nhost.docker.internal")
 
-    def test_wsl_linux_fallback_auto_falls_back_to_host_docker_internal(self) -> None:
+    def test_wsl_linux_fallback_auto_uses_resolved_ip_for_host_docker_internal(self) -> None:
         resolved = self.run_bash(
             """
             is_wsl(){ return 0; }
@@ -106,13 +106,17 @@ class LauncherFunctionTests(unittest.TestCase):
             CHROME_HOST_IN_CONTAINER='host.docker.internal'
             detect_wsl_gateway_ip(){ printf '172.29.0.1\\n'; }
             probe_chrome_host_from_container(){
-              [[ "$1" == "host.docker.internal" ]]
+              if [[ "$1" == "host.docker.internal" ]]; then
+                printf '192.168.65.2\\n'
+                return 0
+              fi
+              return 1
             }
             resolve_wsl_linux_fallback_host_route >/dev/null
             printf '%s\\n' "${CHROME_HOST_IN_CONTAINER}"
             """
         )
-        self.assertEqual(resolved, "host.docker.internal")
+        self.assertEqual(resolved, "192.168.65.2")
 
     def test_wsl_linux_fallback_does_not_probe_when_explicit_chrome_host_set(self) -> None:
         resolved = self.run_bash(
@@ -258,6 +262,28 @@ class LauncherFunctionTests(unittest.TestCase):
         )
         self.assertIn("--start-maximized", resolved)
 
+    def test_wsl_windows_host_route_uses_resolved_ip_from_hostname(self) -> None:
+        resolved = self.run_bash(
+            """
+            is_wsl(){ return 0; }
+            WSL_CHROME_LAUNCH_BACKEND='wsl-windows'
+            CHROME_HOST_IN_CONTAINER_RAW=''
+            CHROME_HOST_IN_CONTAINER='host.docker.internal'
+            resolve_wsl_windows_host_candidates(){ printf 'host.docker.internal\\n172.29.0.1\\n'; }
+            probe_chrome_host_from_container(){
+              if [[ "$1" == "host.docker.internal" ]]; then
+                printf '192.168.65.2\\n'
+                return 0
+              fi
+              return 1
+            }
+            resolve_wsl_windows_host_route
+            printf 'effective=%s\\n' "${CHROME_HOST_IN_CONTAINER}"
+            """
+        )
+        self.assertIn("Selected CHROME_HOST_IN_CONTAINER=192.168.65.2 via host.docker.internal", resolved)
+        self.assertTrue(resolved.rstrip().endswith("effective=192.168.65.2"))
+
     def test_wsl_windows_host_failover_selects_second_candidate(self) -> None:
         resolved = self.run_bash(
             """
@@ -266,7 +292,13 @@ class LauncherFunctionTests(unittest.TestCase):
             CHROME_HOST_IN_CONTAINER_RAW=''
             CHROME_HOST_IN_CONTAINER='host.docker.internal'
             resolve_wsl_windows_host_candidates(){ printf 'host.docker.internal\\n172.29.0.1\\n'; }
-            probe_chrome_host_from_container(){ [[ "$1" == "172.29.0.1" ]]; }
+            probe_chrome_host_from_container(){
+              if [[ "$1" == "172.29.0.1" ]]; then
+                printf '172.29.0.1\\n'
+                return 0
+              fi
+              return 1
+            }
             resolve_wsl_windows_host_route >/dev/null
             printf '%s\\n' "${CHROME_HOST_IN_CONTAINER}"
             """
@@ -288,15 +320,68 @@ class LauncherFunctionTests(unittest.TestCase):
         )
         self.assertEqual(resolved, "custom-host,0")
 
-    def test_rewrite_ws_url_for_container_rewrites_any_host(self) -> None:
+    def test_macos_host_route_uses_resolved_ip_from_host_docker_internal(self) -> None:
         resolved = self.run_bash(
             """
+            is_macos(){ return 0; }
+            CHROME_HOST_IN_CONTAINER_RAW=''
             CHROME_HOST_IN_CONTAINER='host.docker.internal'
+            probe_chrome_host_from_container(){
+              if [[ "$1" == "host.docker.internal" ]]; then
+                printf '192.168.65.2\\n'
+                return 0
+              fi
+              return 1
+            }
+            resolve_macos_host_route
+            printf 'effective=%s mode=%s\\n' "${CHROME_HOST_IN_CONTAINER}" "${WSL_HOST_ROUTE_MODE}"
+            """
+        )
+        self.assertIn("Selected CHROME_HOST_IN_CONTAINER=192.168.65.2 via host.docker.internal", resolved)
+        self.assertTrue(resolved.rstrip().endswith("effective=192.168.65.2 mode=macos-probed"))
+
+    def test_macos_host_route_falls_back_to_gateway_docker_internal(self) -> None:
+        resolved = self.run_bash(
+            """
+            is_macos(){ return 0; }
+            CHROME_HOST_IN_CONTAINER_RAW=''
+            CHROME_HOST_IN_CONTAINER='host.docker.internal'
+            probe_chrome_host_from_container(){
+              if [[ "$1" == "gateway.docker.internal" ]]; then
+                printf '192.168.65.3\\n'
+                return 0
+              fi
+              return 1
+            }
+            resolve_macos_host_route >/dev/null
+            printf '%s,%s\\n' "${CHROME_HOST_IN_CONTAINER}" "${WSL_HOST_ROUTE_MODE}"
+            """
+        )
+        self.assertEqual(resolved, "192.168.65.3,macos-probed")
+
+    def test_macos_host_route_skips_probe_when_explicit_host_set(self) -> None:
+        resolved = self.run_bash(
+            """
+            is_macos(){ return 0; }
+            CHROME_HOST_IN_CONTAINER_RAW='custom-host'
+            CHROME_HOST_IN_CONTAINER='custom-host'
+            calls=0
+            probe_chrome_host_from_container(){ calls=$((calls + 1)); return 1; }
+            resolve_macos_host_route >/dev/null
+            printf '%s,%s\\n' "${CHROME_HOST_IN_CONTAINER}" "${calls}"
+            """
+        )
+        self.assertEqual(resolved, "custom-host,0")
+
+    def test_rewrite_ws_url_for_container_rewrites_to_selected_ip(self) -> None:
+        resolved = self.run_bash(
+            """
+            CHROME_HOST_IN_CONTAINER='192.168.65.2'
             CHROME_PORT='9222'
             rewrite_ws_url_for_container 'ws://172.29.0.1:9222/devtools/browser/abc'
             """
         )
-        self.assertEqual(resolved, "ws://host.docker.internal:9222/devtools/browser/abc")
+        self.assertEqual(resolved, "ws://192.168.65.2:9222/devtools/browser/abc")
 
     def test_rewrite_ws_url_for_container_uses_explicit_container_host(self) -> None:
         resolved = self.run_bash(
@@ -471,15 +556,46 @@ class LauncherFunctionTests(unittest.TestCase):
             ensure_docker_access(){ return 0; }
             resolve_output_layout(){ HOST_OUTPUT_DIR='/tmp'; HOST_SCREENSHOT_DIR='/tmp/screenshots'; SCREENSHOT_SUBPATH='screenshots'; CONTAINER_SAVE_DIR='/data/output/screenshots'; return 0; }
             resolve_container_targets(){ return 0; }
-            build_docker_host_args(){ CHROME_HOST_IN_CONTAINER='host.docker.internal'; WSL_HOST_ROUTE_MODE='wsl-windows-probed'; DOCKER_HOST_ARGS=(); return 0; }
+            build_docker_host_args(){ CHROME_HOST_IN_CONTAINER='192.168.65.2'; WSL_HOST_ROUTE_MODE='wsl-windows-probed'; DOCKER_HOST_ARGS=(); return 0; }
             resolve_browser_ws_url(){ printf 'ws://172.29.0.1:9222/devtools/browser/abc\\n'; }
             resolve_ws_url(){ printf 'ws://172.29.0.1:9222/devtools/page/xyz\\n'; }
             docker(){ return 1; }
             cmd_container
             """
         )
-        self.assertIn("Container browser websocket:  ws://host.docker.internal:9222/devtools/browser/abc", completed.stdout)
-        self.assertIn("Container page websocket URL: ws://host.docker.internal:9222/devtools/page/xyz", completed.stdout)
+        self.assertIn("Container browser websocket:  ws://192.168.65.2:9222/devtools/browser/abc", completed.stdout)
+        self.assertIn("Container page websocket URL: ws://192.168.65.2:9222/devtools/page/xyz", completed.stdout)
+
+    def test_cmd_container_rewrites_browser_websocket_to_probed_macos_ip(self) -> None:
+        completed = self.run_bash_capture(
+            """
+            is_macos(){ return 0; }
+            is_wsl(){ return 1; }
+            is_native_linux(){ return 1; }
+            APP_NAME='interaction_showcase'
+            CHROME_HOST_IN_CONTAINER_RAW=''
+            CHROME_HOST_IN_CONTAINER='host.docker.internal'
+            command_exists(){ [[ "$1" == "curl" || "$1" == "docker" ]]; }
+            ensure_curl_access(){ return 0; }
+            ensure_docker_access(){ return 0; }
+            resolve_output_layout(){ HOST_OUTPUT_DIR='/tmp'; HOST_SCREENSHOT_DIR='/tmp/screenshots'; SCREENSHOT_SUBPATH='screenshots'; CONTAINER_SAVE_DIR='/data/output/screenshots'; return 0; }
+            resolve_container_targets(){ return 0; }
+            probe_chrome_host_from_container(){
+              if [[ "$1" == "host.docker.internal" ]]; then
+                printf '192.168.65.2\\n'
+                return 0
+              fi
+              return 1
+            }
+            resolve_browser_ws_url(){ printf 'ws://127.0.0.1:9222/devtools/browser/abc\\n'; }
+            resolve_ws_url(){ printf 'ws://127.0.0.1:9222/devtools/page/xyz\\n'; }
+            docker(){ return 1; }
+            cmd_container
+            """
+        )
+        self.assertIn("Container-side DevTools host:  192.168.65.2 (macos-probed)", completed.stdout)
+        self.assertIn("Container browser websocket:  ws://192.168.65.2:9222/devtools/browser/abc", completed.stdout)
+        self.assertIn("Container page websocket URL: ws://192.168.65.2:9222/devtools/page/xyz", completed.stdout)
 
     def test_cmd_doctor_reports_host_side_endpoint_and_container_route(self) -> None:
         resolved = self.run_bash(
@@ -492,15 +608,15 @@ class LauncherFunctionTests(unittest.TestCase):
             resolve_platform(){ printf 'wsl\\n'; }
             cmd_chrome(){ WSL_CHROME_LAUNCH_BACKEND='wsl-windows'; return 0; }
             wait_for_chrome(){ return 0; }
-            curl(){ printf '{"webSocketDebuggerUrl":"ws://172.29.0.1:9222/devtools/browser/abc"}\\n'; return 0; }
+            fetch_host_devtools_version_json_into_state(){ HOST_DEVTOOLS_SOURCE_LABEL='http://127.0.0.1:9222/json/version'; HOST_DEVTOOLS_VERSION_JSON='{"webSocketDebuggerUrl":"ws://172.29.0.1:9222/devtools/browser/abc"}'; return 0; }
             ensure_image(){ return 0; }
-            build_docker_host_args(){ CHROME_HOST_IN_CONTAINER='host.docker.internal'; WSL_HOST_ROUTE_MODE='wsl-windows-probed'; DOCKER_HOST_ARGS=(); return 0; }
+            build_docker_host_args(){ CHROME_HOST_IN_CONTAINER='192.168.65.2'; WSL_HOST_ROUTE_MODE='wsl-windows-probed'; DOCKER_HOST_ARGS=(); return 0; }
             run_container_devtools_probe(){ printf 'probe-ok\\n'; return 0; }
             cmd_doctor
             """
         )
         self.assertIn("Host-side DevTools endpoint: http://127.0.0.1:9222/json/version", resolved)
-        self.assertIn("Container-side DevTools host: host.docker.internal (wsl-windows-probed)", resolved)
+        self.assertIn("Container-side DevTools host: 192.168.65.2 (wsl-windows-probed)", resolved)
 
     def test_cmd_doctor_reports_windows_local_powershell_host_endpoint(self) -> None:
         resolved = self.run_bash(
@@ -515,7 +631,7 @@ class LauncherFunctionTests(unittest.TestCase):
             wait_for_chrome(){ HOST_DEVTOOLS_SOURCE_LABEL='windows-local-powershell://127.0.0.1:9222/json/version'; return 0; }
             fetch_host_devtools_version_json_into_state(){ HOST_DEVTOOLS_VERSION_JSON='{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/abc"}'; return 0; }
             ensure_image(){ return 0; }
-            build_docker_host_args(){ CHROME_HOST_IN_CONTAINER='host.docker.internal'; WSL_HOST_ROUTE_MODE='wsl-windows-probed'; DOCKER_HOST_ARGS=(); return 0; }
+            build_docker_host_args(){ CHROME_HOST_IN_CONTAINER='192.168.65.2'; WSL_HOST_ROUTE_MODE='wsl-windows-probed'; DOCKER_HOST_ARGS=(); return 0; }
             run_container_devtools_probe(){ printf 'probe-ok\\n'; return 0; }
             cmd_doctor
             """
@@ -538,6 +654,7 @@ class LauncherFunctionTests(unittest.TestCase):
     def test_cmd_up_normalizes_targets_for_wsl_windows_backend(self) -> None:
         resolved = self.run_bash(
             """
+            is_wsl(){ return 0; }
             ensure_hash_tool(){ return 0; }
             ensure_browser_launch_prerequisites(){ return 0; }
             ensure_catalogs(){ return 0; }
@@ -618,7 +735,7 @@ class LauncherFunctionTests(unittest.TestCase):
             cmd_chrome(){ return 0; }
             wait_for_chrome(){ return 0; }
             run_container_devtools_probe(){ printf 'probe-ok\\n'; return 0; }
-            CHROME_HOST_IN_CONTAINER='host.docker.internal'
+            CHROME_HOST_IN_CONTAINER='192.168.65.2'
             CHROME_VERSION_URL='http://127.0.0.1:9222/json/version'
             WSL_CHROME_LAUNCH_BACKEND='wsl-windows'
             cmd_container(){ return 2; }
@@ -628,7 +745,7 @@ class LauncherFunctionTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("[stage] container_exit code=2", completed.stdout)
         self.assertIn("backend=wsl-windows", completed.stdout)
-        self.assertIn("chrome_host_in_container=host.docker.internal", completed.stdout)
+        self.assertIn("chrome_host_in_container=192.168.65.2", completed.stdout)
         self.assertIn("devtools_endpoint=http://127.0.0.1:9222/json/version", completed.stdout)
 
 

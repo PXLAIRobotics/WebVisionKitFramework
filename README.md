@@ -265,10 +265,14 @@ APP_NAME=simple_drag TARGET_URL_OVERRIDE=game://simple_drag ./launch.bash
 - `CHROME_APP`
 - `CHROME_PORT`
 - `CHROME_PROFILE_DIR`
+- `CHROME_HOST_IN_CONTAINER`
 - `CHROME_REMOTE_ALLOW_ORIGINS`
+
+On macOS with Docker Desktop, the launcher probes the container-to-host DevTools route and may pass an IP literal into the container even when discovery starts from `host.docker.internal`. This keeps Chrome DevTools WebSocket handshakes compatible with Chrome versions that reject non-localhost hostnames in the `Host` header.
 
 On WSL, the default Chrome profile directory is a Windows-native path under `LocalApplicationData\WebVisionKit\chrome-cdp-profile`.
 If Windows Chrome launch is unavailable, the launcher falls back to Linux Chrome in WSL and uses `/tmp/webvisionkit-chrome-cdp-profile` by default.
+When Windows Chrome is used from WSL, the launcher may discover Chrome through `host.docker.internal` but pass an IP literal into the container. This keeps Chrome DevTools WebSocket handshakes compatible with Chrome versions that reject non-localhost hostnames in the `Host` header.
 
 ### Runtime
 
@@ -330,9 +334,10 @@ The test suite covers:
 
 ### The container cannot reach `host.docker.internal`
 
-- macOS and Docker Desktop: the default hostname should work
+- macOS and Docker Desktop: WebVisionKit probes `host.docker.internal` and `gateway.docker.internal` from inside the container and selects the first route that validates both DevTools HTTP and WebSocket access
 - Native Linux: WebVisionKit adds `--add-host=host.docker.internal:host-gateway` automatically
-- WSL2: use Docker Desktop with WSL integration enabled
+- WSL2: use Docker Desktop with WSL integration enabled; the launcher validates DevTools from inside Docker and may select the resolved IP instead of the hostname
+- Other Docker runtimes: set `CHROME_HOST_IN_CONTAINER` explicitly to a route the container can use to reach host Chrome
 
 ### WSL launches Chrome but the endpoint never appears
 
@@ -346,8 +351,8 @@ The test suite covers:
 
 ### WSL Linux fallback launches Chrome but container cannot connect
 
-- The launcher tries container reachability in this order when Linux fallback mode is used: WSL gateway first, then `host.docker.internal`
-- It automatically selects the first reachable candidate for `CHROME_HOST_IN_CONTAINER`
+- The launcher tries DevTools connectivity in this order when Linux fallback mode is used: WSL gateway first, then `host.docker.internal`
+- It automatically selects the first candidate that can complete a DevTools HTTP and WebSocket probe, using an IP literal when a hostname resolves inside Docker
 - If your setup uses a different route, set `CHROME_HOST_IN_CONTAINER` explicitly before launch
 - Re-run `./launch.bash doctor` and check the logged "Effective CHROME_HOST_IN_CONTAINER"
 
