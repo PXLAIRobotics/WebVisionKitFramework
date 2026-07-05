@@ -1160,6 +1160,11 @@ resolve_wsl_windows_host_candidates() {
   done | awk '!seen[$0]++'
 }
 
+resolve_macos_host_candidates() {
+  printf '%s\n' "host.docker.internal"
+  printf '%s\n' "gateway.docker.internal"
+}
+
 probe_chrome_host_from_container() {
   local host="$1"
   local probe_code
@@ -1298,11 +1303,71 @@ resolve_wsl_windows_host_route() {
   return 1
 }
 
+resolve_macos_host_route() {
+  local candidate
+  local candidate_list=""
+  local -a candidates=()
+  local -a tried=()
+
+  if ! is_macos; then
+    return 0
+  fi
+
+  WSL_HOST_ROUTE_TRIED=""
+
+  if [[ -n "${CHROME_HOST_IN_CONTAINER_RAW}" ]]; then
+    WSL_HOST_ROUTE_MODE="explicit-user"
+    echo "[info] Using explicit CHROME_HOST_IN_CONTAINER=${CHROME_HOST_IN_CONTAINER}."
+    return 0
+  fi
+
+  while IFS= read -r candidate; do
+    [[ -n "${candidate}" ]] && candidates+=( "${candidate}" )
+  done < <(resolve_macos_host_candidates)
+
+  if (( ${#candidates[@]} == 0 )); then
+    error_exit "Could not determine any macOS Docker host candidates. Set CHROME_HOST_IN_CONTAINER explicitly."
+  fi
+
+  candidate_list="$(IFS=', '; echo "${candidates[*]}")"
+  echo "[info] macOS Docker host candidates: ${candidate_list}"
+
+  for candidate in "${candidates[@]}"; do
+    local effective_host
+    tried+=( "${candidate}" )
+    echo "[info] Probing container DevTools route via ${candidate}:${CHROME_PORT}"
+    if effective_host="$(probe_chrome_host_from_container "${candidate}" 2>/dev/null)"; then
+      effective_host="$(printf '%s\n' "${effective_host}" | awk 'NF { print; exit }')"
+      if [[ -z "${effective_host}" ]]; then
+        echo "[warn] Candidate ${candidate}:${CHROME_PORT} did not return an effective container host."
+        continue
+      fi
+      CHROME_HOST_IN_CONTAINER="${effective_host}"
+      WSL_HOST_ROUTE_MODE="macos-probed"
+      if [[ "${effective_host}" == "${candidate}" ]]; then
+        echo "[info] Selected CHROME_HOST_IN_CONTAINER=${effective_host} after successful DevTools probe."
+      else
+        echo "[info] Selected CHROME_HOST_IN_CONTAINER=${effective_host} via ${candidate} after successful DevTools probe."
+      fi
+      return 0
+    fi
+    echo "[warn] Candidate ${candidate}:${CHROME_PORT} did not pass the container DevTools probe."
+  done
+
+  WSL_HOST_ROUTE_TRIED="$(IFS=', '; echo "${tried[*]}")"
+  return 1
+}
+
 resolve_container_chrome_host_route() {
   if [[ -n "${CHROME_HOST_IN_CONTAINER_RAW}" ]]; then
     CHROME_HOST_IN_CONTAINER="${CHROME_HOST_IN_CONTAINER_RAW}"
     WSL_HOST_ROUTE_MODE="explicit-user"
     return 0
+  fi
+
+  if is_macos; then
+    resolve_macos_host_route
+    return $?
   fi
 
   if ! is_wsl; then
